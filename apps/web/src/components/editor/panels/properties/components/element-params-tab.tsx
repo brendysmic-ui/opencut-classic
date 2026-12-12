@@ -13,10 +13,11 @@ import {
 	type ElementParamDefinition,
 } from "@/params/registry";
 import type { TimelineElement } from "@/timeline";
+import { useElementPreview } from "@/timeline/hooks/use-element-preview";
 import type { MediaTime } from "@/wasm";
 
 export function ElementParamsTab({
-	element,
+	element: committedElement,
 	trackId,
 	paramKeys,
 	sectionKey,
@@ -26,6 +27,11 @@ export function ElementParamsTab({
 	paramKeys?: readonly string[];
 	sectionKey: string;
 }) {
+	const { renderElement: element } = useElementPreview({
+		trackId,
+		elementId: committedElement.id,
+		fallback: committedElement,
+	});
 	const { localTime, isPlayheadWithinElementRange } = useElementPlayhead({
 		startTime: element.startTime,
 		duration: element.duration,
