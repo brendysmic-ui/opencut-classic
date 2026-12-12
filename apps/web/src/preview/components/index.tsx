@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import useDeepCompareEffect from "use-deep-compare-effect";
+import { toast } from "sonner";
 import { useEditor } from "@/editor/use-editor";
 import { useRafLoop } from "@/hooks/use-raf-loop";
 import { useContainerSize } from "@/hooks/use-container-size";
@@ -121,6 +122,8 @@ function RenderTreeController() {
 	return null;
 }
 
+const RENDER_RETRY_DELAY_MS = 500;
+
 function PreviewCanvas({
 	container,
 	onToggleFullscreen,
@@ -142,6 +145,11 @@ function PreviewCanvas({
 	const lastFrameRef = useRef(-1);
 	const lastSceneRef = useRef<RootNode | null>(null);
 	const renderingRef = useRef(false);
+	const failedRenderRef = useRef<{
+		scene: RootNode;
+		frame: number;
+		retryAt: number;
+	} | null>(null);
 	const { width: nativeWidth, height: nativeHeight } = usePreviewSize();
 	const viewportSize = useContainerSize({ containerRef: viewportRef });
 	const editor = useEditor();
@@ -182,7 +190,7 @@ function PreviewCanvas({
 		};
 	}, [renderer]);
 
-	const render = useCallback(() => {
+	const render = useCallback(async () => {
 		if (!renderTree || renderingRef.current) return;
 
 		const renderTime = Math.min(
@@ -201,14 +209,37 @@ function PreviewCanvas({
 			return;
 		}
 
+		// Skip a known bad frame while paused. Scene edits bypass the cooldown.
+		const failure = failedRenderRef.current;
+		if (
+			failure?.scene === renderTree &&
+			(failure.frame === frame || performance.now() < failure.retryAt)
+		) {
+			return;
+		}
+
 		renderingRef.current = true;
-		lastSceneRef.current = renderTree;
-		lastFrameRef.current = frame;
-		renderer
-			.render({ node: renderTree, time: renderTime })
-			.then(() => {
-				renderingRef.current = false;
-			});
+		try {
+			await renderer.render({ node: renderTree, time: renderTime });
+			lastSceneRef.current = renderTree;
+			lastFrameRef.current = frame;
+			failedRenderRef.current = null;
+		} catch (error) {
+			failedRenderRef.current = {
+				scene: renderTree,
+				frame,
+				retryAt: performance.now() + RENDER_RETRY_DELAY_MS,
+			};
+			if (!failure) {
+				console.warn("Preview render failed at frame", frame, error);
+				toast.error("Preview could not render this frame", {
+					id: "preview-render-error",
+					description: String(error),
+				});
+			}
+		} finally {
+			renderingRef.current = false;
+		}
 	}, [renderer, renderTree, editor.playback, editor.timeline]);
 
 	useRafLoop(render);
