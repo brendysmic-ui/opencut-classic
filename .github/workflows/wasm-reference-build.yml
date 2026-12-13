@@ -1,0 +1,109 @@
+name: WASM reference build
+on:
+  push:
+    branches: [ci/wasm-reference-build]
+    paths: [.github/workflows/wasm-reference-build.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      SOURCE_SHA: 2bb65daae35a2b2884c77b89e9e0b2a318b3433d
+      RUSTUP_TOOLCHAIN: 1.94.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Verify source and LF lockfiles
+        run: |
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          cat > "$RUNNER_TEMP/locks.sha256" <<'EOF'
+          75ebd5fd73ff5eb0241f0568fed39b701f1eb941b093a6d420d2edf17148f5e6  Cargo.lock
+          42f0cad419a00ad81dbc04b825bece67251178dc2cd8b8e2599dada7c380d6d8  bun.lock
+          EOF
+          sha256sum -c "$RUNNER_TEMP/locks.sha256"
+
+      - name: Install Rust and verified Linux tools
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustc -V | grep '^rustc 1\.94\.1 '
+          cargo -V | grep '^cargo 1\.94\.1 '
+          rustup target list --installed | grep -Fx wasm32-unknown-unknown
+          cd "$RUNNER_TEMP"
+          mkdir tools
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "https://github.com/$1/releases/download/$2/$3.tar.gz" -o "$3.tar.gz"
+            echo "$4  $3.tar.gz" | sha256sum -c -
+            tar -xzf "$3.tar.gz" --no-same-owner
+          }
+          pack=wasm-pack-v0.15.0-x86_64-unknown-linux-musl
+          bind=wasm-bindgen-0.2.116-x86_64-unknown-linux-musl
+          opt=binaryen-version_117
+          fetch wasm-bindgen/wasm-pack v0.15.0 "$pack" c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a
+          fetch wasm-bindgen/wasm-bindgen 0.2.116 "$bind" f10d233eb87aaaed4a6a3af3d52ab9a3420ab35103c18fe2c6a69527bfbf7035
+          fetch WebAssembly/binaryen version_117 "$opt-x86_64-linux" 3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212
+          install "$pack/wasm-pack" "$bind/wasm-bindgen" "$bind/wasm-bindgen-test-runner" tools/
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+          echo "$PWD/$opt/bin" >> "$GITHUB_PATH"
+
+      - name: Check and build release
+        run: |
+          test "$(wasm-pack --version)" = "wasm-pack 0.15.0"
+          test "$(wasm-bindgen --version)" = "wasm-bindgen 0.2.116"
+          wasm-opt --version | grep -w 117
+          cargo check --locked -p opencut-wasm --target wasm32-unknown-unknown
+          wasm-pack -v build rust/wasm --mode no-install --release --target bundler --out-dir pkg -- --locked
+
+      - name: Inspect package and record provenance
+        run: |
+          sha256sum -c "$RUNNER_TEMP/locks.sha256"
+          git diff --exit-code HEAD -- Cargo.lock bun.lock
+          mkdir -p reference/pkg
+          cd rust/wasm/pkg
+          files=(package.json opencut_wasm{.js,_bg.js,_bg.wasm,.d.ts})
+          if [[ -f opencut_wasm_bg.wasm.d.ts ]]; then files+=(opencut_wasm_bg.wasm.d.ts); fi
+          for file in "${files[@]}"; do
+            test -s "$file" && test ! -L "$file" || exit 1
+            cp "$file" "$GITHUB_WORKSPACE/reference/pkg/"
+          done
+          cd "$GITHUB_WORKSPACE/reference"
+          {
+            echo "workflow=$GITHUB_SHA source=$SOURCE_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT"
+            echo "ubuntu-24.04 x86_64 wasm32-unknown-unknown release bundler locked"
+            date -u
+            rustc -Vv
+            cargo -V
+            wasm-pack --version
+            wasm-bindgen --version
+            wasm-opt --version
+            cat "$RUNNER_TEMP/locks.sha256"
+            wc -c pkg/*
+          } > build-info.txt
+          node <<'JS' >> build-info.txt
+          const fs = require('node:fs')
+          const pkg = require('./pkg/package.json')
+          if (pkg.name !== 'opencut-wasm' || pkg.version !== '0.2.10') throw Error('Unexpected package')
+          const mod = new WebAssembly.Module(fs.readFileSync('pkg/opencut_wasm_bg.wasm'))
+          console.log(pkg.name, pkg.version, WebAssembly.Module.exports(mod).map(e => e.name).join('\n'))
+          for (const section of WebAssembly.Module.customSections(mod, 'producers'))
+            console.log('producers (hex)', Buffer.from(section).toString('hex'))
+          JS
+          sha256sum pkg/* build-info.txt > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: opencut-wasm-reference-2bb65daa
+          path: reference/
+          if-no-files-found: error
+          retention-days: 7
