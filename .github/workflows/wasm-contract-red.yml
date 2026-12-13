@@ -1,0 +1,219 @@
+name: WASM contract RED
+on:
+  push:
+    branches: [ci/wasm-contract-red]
+    paths: [.github/workflows/wasm-contract-red.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 2bb65daae35a2b2884c77b89e9e0b2a318b3433d
+      RUSTUP_TOOLCHAIN: 1.94.1
+      WASM_PACKAGE_DIR: ${{ github.workspace }}/rust/wasm/pkg
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify three commits and approved files
+        run: |
+          mkdir reports
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --merges --count "$BASE..HEAD")" = 0
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          test "$(git rev-list --count "$BASE..HEAD")" = 2
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/wasm-contract-red.yml
+          red=$(git rev-parse HEAD^)
+          git switch --detach "$red"
+          git diff --exit-code "$BASE" HEAD -- . ':!rust/wasm/tests/frame-contract.mjs' ':!rust/wasm/tests/frame_contract.rs'
+          echo "base=$BASE red=$red workflow=$GITHUB_SHA run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT" | tee reports/build.txt
+          cat > reports/inputs.sha256 <<'EOF'
+          d08315632e49584bcf718deeeebde4201d1f7d093be1e044bfd1f4749a453c22  rust/wasm/tests/frame-contract.mjs
+          8a2d1b975230f567f0019962ad53a56965fe9dcb3d11c886bffd41f801365c99  rust/wasm/tests/frame_contract.rs
+          75ebd5fd73ff5eb0241f0568fed39b701f1eb941b093a6d420d2edf17148f5e6  Cargo.lock
+          42f0cad419a00ad81dbc04b825bece67251178dc2cd8b8e2599dada7c380d6d8  bun.lock
+          EOF
+          sha256sum -c reports/inputs.sha256
+
+      - name: Install Rust and verified Linux tools
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --target wasm32-unknown-unknown --no-self-update
+          rustc -V | grep '^rustc 1\.94\.1 '
+          cargo -V | grep '^cargo 1\.94\.1 '
+          rustup target list --installed | grep -Fx wasm32-unknown-unknown
+          cd "$RUNNER_TEMP"
+          node_dist=node-v24.20.0-linux-x64
+          curl --proto '=https' -fsS --retry 3 "https://nodejs.org/dist/v24.20.0/$node_dist.tar.xz" -o node.tar.xz
+          echo "2f2c0da162318f0de47665410c7c8c2ed3d36c8f3105de4bbc61176c70a7cbf2  node.tar.xz" | sha256sum -c -
+          tar -xJf node.tar.xz --no-same-owner
+          echo "$PWD/$node_dist/bin" >> "$GITHUB_PATH"
+          mkdir tools
+          fetch() {
+            curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 "https://github.com/$1/releases/download/$2/$3.tar.gz" -o "$3.tar.gz"
+            echo "$4  $3.tar.gz" | sha256sum -c -
+            tar -xzf "$3.tar.gz" --no-same-owner
+          }
+          pack=wasm-pack-v0.15.0-x86_64-unknown-linux-musl
+          bind=wasm-bindgen-0.2.116-x86_64-unknown-linux-musl
+          opt=binaryen-version_117
+          fetch wasm-bindgen/wasm-pack v0.15.0 "$pack" c09f971ecaed9a2efc80fdcea7a00ef6b53c7fadc8c57d1f61b53a6aa66b668a
+          fetch wasm-bindgen/wasm-bindgen 0.2.116 "$bind" f10d233eb87aaaed4a6a3af3d52ab9a3420ab35103c18fe2c6a69527bfbf7035
+          fetch WebAssembly/binaryen version_117 "$opt-x86_64-linux" 3dc677006555b355ea2da5e82602065a161d5e83eaefd3f759afa00b96e83212
+          install "$pack/wasm-pack" "$bind/wasm-bindgen" "$bind/wasm-bindgen-test-runner" tools/
+          echo "$PWD/tools" >> "$GITHUB_PATH"
+          echo "$PWD/$opt/bin" >> "$GITHUB_PATH"
+
+      - name: Check and build release
+        run: |
+          test "$(wasm-pack --version)" = "wasm-pack 0.15.0"
+          test "$(wasm-bindgen --version)" = "wasm-bindgen 0.2.116"
+          wasm-opt --version | grep -w 117
+          test "$(node -v)" = v24.20.0
+          {
+            date -u
+            uname -m
+            rustc -Vv
+            cargo -V
+            wasm-pack --version
+            wasm-bindgen --version
+            wasm-opt --version
+            node -v
+          } >> reports/build.txt
+          logged() {
+            local label="$1" rc=0
+            shift
+            "$@" > "reports/$label.log" 2>&1 || rc=$?
+            echo "$rc" > "reports/$label.exit"
+            cat "reports/$label.log"
+            return "$rc"
+          }
+          logged cargo-check cargo check --locked -p opencut-wasm --target wasm32-unknown-unknown
+          logged wasm-pack wasm-pack -v build rust/wasm --mode no-install --release --target bundler --out-dir pkg -- --locked
+
+      - name: Build integration test and generate Node bindings
+        run: |
+          rc=0
+          cargo test --locked --release -p opencut-wasm --target wasm32-unknown-unknown \
+            --test frame_contract --no-run --message-format=json \
+            > reports/cargo.jsonl 2> reports/compiler.log || rc=$?
+          echo "$rc" > reports/cargo.exit
+          cat reports/compiler.log >&2
+          diagnostic_rc=0
+          node -e '
+            const lines = require("node:fs").readFileSync("reports/cargo.jsonl", "utf8");
+            for (const line of lines.split("\n").filter(Boolean)) {
+              const event = JSON.parse(line);
+              if (event.reason === "compiler-message")
+                console.log(event.message.rendered ?? event.message.message);
+            }
+          ' 2>&1 | tee reports/compiler-diagnostics.txt || diagnostic_rc=$?
+          if (( rc != 0 )); then exit "$rc"; fi
+          if (( diagnostic_rc != 0 )); then exit "$diagnostic_rc"; fi
+          wasm=$(jq -ers '[.[] | select(.reason=="compiler-artifact" and .target.name=="frame_contract"
+            and (.target.kind | index("test")) and .profile.test and .executable != null) | .executable]
+            | if length==1 then .[0] else error("Expected one test executable") end' reports/cargo.jsonl)
+          [[ "$wasm" == *.wasm && -s "$wasm" ]]
+          dir="$RUNNER_TEMP/probe"
+          mkdir "$dir"
+          wasm-bindgen --target nodejs --out-dir "$dir" --out-name frame_contract "$wasm"
+          echo "FRAME_PROBE=$dir/frame_contract.js" >> "$GITHUB_ENV"
+          sha256sum "$wasm" "$dir"/* rust/wasm/pkg/*.{wasm,js} > reports/binaries.sha256
+
+      - name: Verify public API and probe independently of RED assertions
+        run: |
+          sha256sum -c reports/inputs.sha256
+          sha256sum -c reports/binaries.sha256
+          node --experimental-wasm-modules --input-type=module <<'JS' | tee reports/probe.txt
+          import assert from 'node:assert/strict';
+          import { createRequire } from 'node:module';
+          const api = await import(process.env.WASM_PACKAGE_DIR + '/opencut_wasm.js');
+          const probe = createRequire(import.meta.url)(process.env.FRAME_PROBE);
+          assert.equal(typeof api.renderFrame, 'function');
+          for (const key of ['round_trip_frame','serialize_scene_effect'])
+            assert.equal(typeof probe[key], 'function', key);
+          const empty = {width: 16, height: 16, clear: {color: [0,0,0,1]}, items: []};
+          assert.deepEqual(probe.round_trip_frame(empty), empty);
+          const scene = probe.serialize_scene_effect();
+          assert.equal(scene.type, 'sceneEffect');
+          console.log('Probe operational', JSON.stringify(scene));
+          JS
+
+      - name: Execute all twelve tests and preserve the real exit code
+        id: tests
+        run: |
+          rc=0
+          node --experimental-wasm-modules --test --test-reporter=tap rust/wasm/tests/frame-contract.mjs \
+            > reports/results.tap 2> reports/node.stderr || rc=$?
+          echo "$rc" > reports/node.exit
+          cat reports/results.tap
+          cat reports/node.stderr >&2
+          exit "$rc"
+
+      - name: Check TAP completeness and RED hypothesis separately
+        if: always() && steps.tests.outcome != 'skipped'
+        run: |
+          node <<'JS' 2>&1 | tee reports/matrix.txt
+          const fs = require('node:fs');
+          const assert = require('node:assert/strict');
+          const tap = fs.readFileSync('reports/results.tap','utf8');
+          const rows = [...tap.matchAll(/^(not ok|ok) (\d+) - (CT-\d\d .*)$/gm)];
+          for (const row of rows) console.log(row[1] === 'ok' ? 'PASS' : 'FAIL', row[3]);
+          const names = [...fs.readFileSync('rust/wasm/tests/frame-contract.mjs','utf8')
+            .matchAll(/test\(\s*"(CT-\d\d [^"]+)"/g)].map(m => m[1]);
+          assert.equal(names.length, 12);
+          assert.deepEqual(rows.map(m => m[3]), names);
+          assert.doesNotMatch(tap, /^(?:not )?ok\b[^\r\n]*#\s*(?:SKIP|TODO)\b|^Bail out!/im);
+          for (const line of ['1..12','# tests 12','# skipped 0','# todo 0','# cancelled 0'])
+            assert.ok(tap.split('\n').includes(line), line);
+          const passed = rows.filter(m => m[1]==='ok').map(m => m[3]);
+          console.log('Passed:', passed, 'Failed:', 12-passed.length);
+          assert.deepEqual(passed, [names[0],names[8],names[10]]);
+          assert.match(tap, /^# fail 9$/m);
+          assert.equal(fs.readFileSync('reports/node.exit','utf8').trim(), '1');
+          const blocks = rows.map((m,i) => tap.slice(m.index,rows[i+1]?.index));
+          for (const i of [1,3,4,9])
+            assert.ok(blocks[i].includes("actual: 'Invalid frame descriptor: Error: missing field `effect_pass_groups`'"), names[i]);
+          assert.ok(blocks[2].includes("actual: 'GPU context not initialized. Call initializeGpu() first.'"), names[2]);
+          for (const i of [5,6,11])
+            assert.ok(blocks[i].includes('missing field `effect_pass_groups`'), names[i]);
+          assert.match(blocks[7], /ERR_ASSERTION/);
+          assert.match(blocks[7], /effect_pass_groups/);
+          assert.match(blocks[7], /effectPassGroups/);
+          console.log('RED distribution and expected failure signatures match.');
+          JS
+
+      - name: Record step outcomes and verify inputs
+        if: always()
+        run: |
+          mkdir -p reports
+          echo "workflow=$GITHUB_SHA base=$BASE run=$GITHUB_RUN_ID attempt=$GITHUB_RUN_ATTEMPT" > reports/run.txt
+          echo 'test step = ${{ steps.tests.outcome }}' > reports/status.txt
+          sha256sum -c reports/inputs.sha256 2>&1 | tee reports/input-verification.txt
+
+      - name: Hash available evidence independently of verification
+        if: always()
+        run: |
+          mkdir -p reports
+          cd reports
+          find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 \
+            | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: wasm-contract-red-${{ github.run_id }}-${{ github.run_attempt }}
+          path: reports/
+          if-no-files-found: error
+          retention-days: 7
